@@ -1,0 +1,103 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ph.edu.uc.miri">
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+    <!-- MIRI-PERM-10: BLE scanning is gated on BLUETOOTH_SCAN +
+         BLUETOOTH_CONNECT at API 31+, and on ACCESS_FINE_LOCATION at
+         30 and below. Undeclared permissions are denied instantly
+         with no dialog, which is what permissions_handler was
+         reporting as 'No permissions found in manifest for: []28'.
+         neverForLocation tells Android 12+ that MIRI does not derive
+         location from BLE, so no location grant is required. -->
+    <!-- Required permissions for ambient companion and telemetry -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.INTERNET"/>
+
+    <!-- MIRI-VIS-01: package visibility.
+
+         Android 11 (API 30) hides other installed apps from an app that
+         targets API 30+. MIRI targets 35, so on every pilot phone running
+         Android 11 or newer, MainActivity.isLaunchable() cannot resolve a
+         launcher intent for ANY package and returns false for all of them.
+         AppInventoryService.loadCandidates() drops every entry whose
+         isLaunchable is false, so the app-categorisation screen showed
+         "Nothing to sort yet", whitelisted_apps was never written, and
+         whitelisted_app_duration (feature 1) sat at 0.0 for every inference
+         the model ever ran. Confirmed on CPH2037, Android 12, 2026-09-22.
+
+         This declares visibility of apps that carry a launcher icon - the
+         documented pattern, and exactly the set the categorisation screen is
+         meant to show the student. QUERY_ALL_PACKAGES is deliberately NOT
+         used: it is broader than needed and Play-restricted.
+
+         PACKAGE_USAGE_STATS is not subject to visibility filtering, which is
+         why usage MINUTES were correct all along while app names and launcher
+         resolution were not. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="MIRI"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher">
+        
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme" />
+              
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+
+        <!-- Kotlin Foreground Service -->
+        <service 
+            android:name=".MiriForegroundService" 
+            android:exported="false" 
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Ambient Companion Telemetry" />
+        </service>
+
+        <!-- Kotlin Overlay Service -->
+        <service 
+            android:name=".MiriOverlayService" 
+            android:exported="false" />
+
+        <!-- Kotlin Accessibility Service -->
+        <service
+            android:name=".MiriAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+    </application>
+</manifest>

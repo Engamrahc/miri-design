@@ -1,0 +1,536 @@
+import 'dart:async';
+import 'dart:io' show SocketException;
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../models/alignment_record.dart';
+import '../models/schedule_model.dart';
+import '../services/notification_service.dart';
+import '../services/usage_service.dart';
+
+/// AlignmentService — Continuous Ambient Pipeline (V8)
+///
+/// Changes vs V7:
+///
+///   [FIX 1 — SecurityException guard in _fetchUsageSafe]
+///   A raw java.lang.SecurityException from the GMS / IUsageStatsManager
+///   layer can arrive as a generic Exception whose toString() contains
+///   "SecurityException" or "Unknown calling package name" BEFORE the Kotlin
+///   plugin boundary wraps it in a PlatformException.
+///
+///   [FIX 2 — _calibratingSentinel]
+///   A new sentinel distinct from _noActivitySentinel for distinct logging.
+///
+///   [PRIVACY (PRV-01)]
+///   Strips per-app identities (`topApps`) before persisting records to Firestore.
+///   Aggregated `categoryBreakdownSeconds` and `alignmentScore` retain the analytical
+///   signal while package/app names never leave the device.
+///
+///   [MIDPOINT-HOUR LABELING (COR-04)]
+///   The audited window is [now-60min, now]; its midpoint hour is used as the label
+///   `hour` property on records sopattern aggregation remains unbiased.
+class AlignmentService {
+  AlignmentService({
+    required UsageService usageService,
+    required NotificationService notificationService,
+    required FirebaseFirestore firestore,
+    required String userId,
+  }) : _usageService = usageService,
+       _notificationService = notificationService,
+       _firestore = firestore,
+       _userId = userId;
+
+  final UsageService _usageService;
+  final NotificationService _notificationService;
+  final FirebaseFirestore _firestore;
+  final String _userId;
+
+  // ── Timing constants ──────────────────────────────────────────────────────
+
+  static const _auditInterval = Duration(minutes: 10);
+  static const _kUsageFetchTimeout = Duration(seconds: 10);
+  static const _kFirestoreReadTimeout = Duration(seconds: 8);
+  static const _kImmediateWriteTimeout = Duration(seconds: 5);
+  static const _kAuditStepTimeout = Duration(seconds: 45);
+
+  // ── State ─────────────────────────────────────────────────────────────────
+
+  Timer? _timer;
+  bool _writeLock = false;
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Lifecycle
+  // ══════════════════════════════════════════════════════════════════════════
+
+  void startAuditLoop() {
+    if (_timer != null) return;
+    debugPrint(
+      '[AlignmentService] ▶ Audit loop started '
+      '(interval: ${_auditInterval.inMinutes} min)',
+    );
+    _timer = Timer.periodic(_auditInterval, (_) => _runAudit());
+
+    Future.delayed(const Duration(seconds: 4), () {
+      if (_timer != null) _runAudit();
+    });
+  }
+
+  void stopAuditLoop() {
+    _timer?.cancel();
+    _timer = null;
+    debugPrint('[AlignmentService] ■ Audit loop stopped');
+  }
+
+  void dispose() => stopAuditLoop();
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Public one-shot audit — background-worker entry point
+  // ══════════════════════════════════════════════════════════════════════════
+
+  Future<bool> runImmediateAudit() async {
+    debugPrint('[AlignmentService] runImmediateAudit: called');
+
+    if (_userId.isEmpty) {
+      debugPrint('[AlignmentService] runImmediateAudit: skipped — no userId');
+      return true;
+    }
+
+    try {
+      final now = DateTime.now();
+
+      final usage = await _fetchUsageSafe(now);
+      debugPrint(
+        '[AlignmentService] runImmediateAudit: '
+        '${usage.totalScreenMinutes} min, ${usage.category.name}, '
+        'score=${usage.alignmentScore?.toStringAsFixed(2) ?? "null"}',
+      );
+
+      final schedule = await _fetchSchedule(now);
+      final block = schedule?.blocksAtHour(now.hour).firstOrNull;
+
+      final status = AlignmentRecord.deriveStatus(
+        usage: usage,
+        scheduledBlock: block,
+      );
+
+      // B12 (COR-04) — midpoint-hour label for the trailing 60-minute window
+      final labelHour = now.subtract(const Duration(minutes: 30)).hour;
+
+      final record = AlignmentRecord(
+        id: _auditDocId(now),
+        userId: _userId,
+        recordedAt: now,
+        hour: labelHour,
+        status: status,
+        // B12 (PRV-01) — strip per-app identities before anything leaves the device
+        actualUsage: usage.copyWith(topApps: const <AppUsageStat>[]),
+        intendedBlockId: block?.id,
+        intendedBlockType: block?.type,
+        scheduleId: schedule?.id,
+      );
+
+      try {
+        await _alignmentRecords
+            .doc(record.id)
+            .set(record.toMap(), SetOptions(merge: true))
+            .timeout(
+              _kImmediateWriteTimeout,
+              onTimeout: () => debugPrint(
+                '[AlignmentService] runImmediateAudit: write timed out',
+              ),
+            );
+        debugPrint(
+          '[AlignmentService] runImmediateAudit: write ✓ → ${record.id}',
+        );
+      } on SocketException catch (e) {
+        debugPrint('[AlignmentService] runImmediateAudit: SocketException: $e');
+      } on FirebaseException catch (e) {
+        debugPrint(
+          '[AlignmentService] runImmediateAudit: '
+          'FirebaseException ${e.code}: ${e.message}',
+        );
+      } on TimeoutException {
+        debugPrint(
+          '[AlignmentService] runImmediateAudit: TimeoutException (secondary)',
+        );
+      }
+
+      if (status == AlignmentStatus.distracted ||
+          status == AlignmentStatus.misaligned) {
+        unawaited(_maybeNudge(record, block));
+      }
+    } catch (e, stack) {
+      debugPrint('[AlignmentService] runImmediateAudit: non-fatal error: $e');
+      debugPrint(stack.toString());
+    }
+
+    debugPrint('[AlignmentService] runImmediateAudit: ✓ complete');
+    return true;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Foreground periodic audit loop
+  // ══════════════════════════════════════════════════════════════════════════
+
+  Future<void> _runAudit() async {
+    if (_userId.isEmpty) {
+      debugPrint('[AlignmentService] _runAudit: skipped — no userId');
+      return;
+    }
+    if (_writeLock) {
+      debugPrint('[AlignmentService] _runAudit: skipped — write lock held');
+      return;
+    }
+
+    _writeLock = true;
+    final now = DateTime.now();
+    debugPrint('[AlignmentService] ⏱ Audit started at $now');
+
+    try {
+      await _runAuditSteps(now).timeout(
+        _kAuditStepTimeout,
+        onTimeout: () => debugPrint(
+          '[AlignmentService] ⚠ Audit exceeded '
+          '${_kAuditStepTimeout.inSeconds}s — exiting gracefully.',
+        ),
+      );
+    } catch (e, stack) {
+      debugPrint('[AlignmentService] ✗ Audit error (non-fatal): $e');
+      debugPrint(stack.toString());
+    } finally {
+      _writeLock = false;
+      debugPrint('[AlignmentService] _runAudit: lock released');
+    }
+  }
+
+  Future<void> _runAuditSteps(DateTime now) async {
+    debugPrint('[AlignmentService] Step 1 — fetching schedule…');
+    final schedule = await _fetchSchedule(now);
+    debugPrint('[AlignmentService] Step 1 ✓ — ${schedule?.id ?? "none"}');
+
+    debugPrint('[AlignmentService] Step 2 — fetching usage…');
+    final usage = await _fetchUsageSafe(now);
+    debugPrint(
+      '[AlignmentService] Step 2 ✓ — '
+      '${usage.totalScreenMinutes} min, ${usage.category.name}, '
+      'score=${usage.alignmentScore?.toStringAsFixed(2) ?? "null (no signal)"}',
+    );
+
+    final block = schedule?.blocksAtHour(now.hour).firstOrNull;
+    final status = AlignmentRecord.deriveStatus(
+      usage: usage,
+      scheduledBlock: block,
+    );
+    debugPrint(
+      '[AlignmentService] Step 3 ✓ — '
+      'status: ${status.name}, block: ${block?.id ?? "none"}',
+    );
+
+    // B13 (COR-04) — midpoint-hour label for the trailing 60-minute window
+    final labelHour = now.subtract(const Duration(minutes: 30)).hour;
+
+    final record = AlignmentRecord(
+      id: _auditDocId(now),
+      userId: _userId,
+      recordedAt: now,
+      hour: labelHour,
+      status: status,
+      // B13 (PRV-01) — strip per-app identities before persisting
+      actualUsage: usage.copyWith(topApps: const <AppUsageStat>[]),
+      intendedBlockId: block?.id,
+      intendedBlockType: block?.type,
+      scheduleId: schedule?.id,
+    );
+    debugPrint('[AlignmentService] Step 4 ✓ — doc id: ${record.id}');
+
+    await _persistRecord(record);
+    debugPrint('[AlignmentService] Step 5 ✓ — Firestore write done');
+
+    if (status == AlignmentStatus.distracted ||
+        status == AlignmentStatus.misaligned) {
+      await _maybeNudge(record, block);
+      debugPrint('[AlignmentService] Step 6 ✓ — nudge sent');
+    }
+
+    debugPrint(
+      '[AlignmentService] ✓ Audit complete — '
+      'status: ${status.name}, '
+      '${usage.totalScreenMinutes} min, ${usage.category.name}',
+    );
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Usage — Smart Scoring V8, NULL-safe, Parcel-hardened, GMS-resilient
+  // ══════════════════════════════════════════════════════════════════════════
+
+  Future<UsageStats> _fetchUsageSafe(DateTime now) async {
+    try {
+      debugPrint(
+        '[AlignmentService] _fetchUsageSafe: calling fetchRawEventWindow…',
+      );
+
+      final raw = await _usageService
+          .fetchRawEventWindow(UsageWindow.lastHour)
+          .timeout(
+            _kUsageFetchTimeout,
+            onTimeout: () {
+              debugPrint(
+                '[AlignmentService] _fetchUsageSafe: '
+                'fetchRawEventWindow timed out — returning empty list',
+              );
+              return <RawAppUsage>[];
+            },
+          );
+
+      final validRaw = raw.where((a) => a.packageName.isNotEmpty).toList();
+
+      if (validRaw.isEmpty) {
+        debugPrint(
+          '[AlignmentService] _fetchUsageSafe: '
+          'no valid entries (raw: ${raw.length}) — No Activity sentinel',
+        );
+        return _noActivitySentinel(now);
+      }
+
+      final discarded = raw.length - validRaw.length;
+      if (discarded > 0) {
+        debugPrint(
+          '[AlignmentService] _fetchUsageSafe: '
+          'discarded $discarded null-packageName rows (Parcel defect)',
+        );
+      }
+
+      return _buildUsageStats(validRaw, now);
+    } on SocketException catch (e) {
+      debugPrint('[AlignmentService] _fetchUsageSafe: SocketException: $e');
+      return _noActivitySentinel(now);
+    } on PlatformException catch (e) {
+      final isSecurityException =
+          e.message?.contains('SecurityException') == true ||
+          e.message?.contains('Unknown calling package') == true ||
+          e.code == 'SECURITY_EXCEPTION';
+
+      if (isSecurityException) {
+        debugPrint(
+          '[AlignmentService] _fetchUsageSafe: '
+          'SecurityException (PlatformException) — GMS conflict: '
+          '${e.code}: ${e.message}',
+        );
+        return _calibratingSentinel(now);
+      }
+
+      debugPrint(
+        '[AlignmentService] _fetchUsageSafe: '
+        'PlatformException ${e.code}: ${e.message}',
+      );
+      return _noActivitySentinel(now);
+    } on MissingPluginException catch (e) {
+      debugPrint('[AlignmentService] _fetchUsageSafe: MissingPlugin: $e');
+      return _noActivitySentinel(now);
+    } on TimeoutException {
+      debugPrint('[AlignmentService] _fetchUsageSafe: TimeoutException');
+      return _noActivitySentinel(now);
+    } catch (e) {
+      final msg = e.toString();
+      final isRawSecurityException =
+          msg.contains('SecurityException') ||
+          msg.contains('Unknown calling package name') ||
+          msg.contains('com.google.android.gms');
+
+      if (isRawSecurityException) {
+        debugPrint(
+          '[AlignmentService] _fetchUsageSafe: '
+          'Raw SecurityException (pre-plugin) — GMS DEVELOPER_ERROR: $e\n'
+          'ACTION: Check Google Play Services version and '
+          'AndroidManifest QUERY_ALL_PACKAGES permission.',
+        );
+        return _calibratingSentinel(now);
+      }
+
+      debugPrint('[AlignmentService] _fetchUsageSafe: unexpected: $e');
+      return _noActivitySentinel(now);
+    }
+  }
+
+  UsageStats _buildUsageStats(List<RawAppUsage> raw, DateTime timestamp) {
+    final totalSeconds = raw.fold<int>(0, (s, a) => s + a.durationSeconds);
+    final totalMinutes = ((totalSeconds / 60).round()).clamp(0, 60);
+
+    final categoryTime = <UsageCategory, int>{};
+    for (final app in raw) {
+      categoryTime[app.category] =
+          (categoryTime[app.category] ?? 0) + app.durationSeconds;
+    }
+
+    final intentionalTime = Map<UsageCategory, int>.from(categoryTime)
+      ..remove(UsageCategory.unknown)
+      ..remove(UsageCategory.utilities);
+
+    final dominant = intentionalTime.isEmpty
+        ? UsageCategory.unknown
+        : intentionalTime.entries
+              .reduce((a, b) => a.value > b.value ? a : b)
+              .key;
+
+    final productiveS = categoryTime[UsageCategory.productive] ?? 0;
+    final socialS = categoryTime[UsageCategory.social] ?? 0;
+    final entertainmentS = categoryTime[UsageCategory.entertainment] ?? 0;
+    final signalTotal = productiveS + socialS + entertainmentS;
+
+    final double? alignmentScore = signalTotal == 0
+        ? null
+        : productiveS / signalTotal;
+
+    debugPrint(
+      '[AlignmentService] _buildUsageStats: '
+      'dominant=$dominant totalMin=$totalMinutes '
+      'score=${alignmentScore?.toStringAsFixed(2) ?? "null"} '
+      'breakdown=${categoryTime.map((k, v) => MapEntry(k.name, "${(v / 60).round()}m"))}',
+    );
+
+    return UsageStats(
+      timestamp: timestamp,
+      totalScreenMinutes: totalMinutes,
+      topApps: raw.take(5).map((r) => r.toAppUsageStat()).toList(),
+      category: dominant,
+      categoryBreakdownSeconds: categoryTime,
+      alignmentScore: alignmentScore,
+    );
+  }
+
+  UsageStats _noActivitySentinel(DateTime timestamp) => UsageStats(
+    timestamp: timestamp,
+    totalScreenMinutes: 0,
+    topApps: const [],
+    category: UsageCategory.unknown,
+    categoryBreakdownSeconds: const {},
+    alignmentScore: null,
+    unlockCount: 0,
+    notificationCount: 0,
+  );
+
+  UsageStats _calibratingSentinel(DateTime timestamp) {
+    debugPrint(
+      '[AlignmentService] ⚠ Returning calibrating sentinel '
+      '(GMS SecurityException — permissions resolving)',
+    );
+    return UsageStats(
+      timestamp: timestamp,
+      totalScreenMinutes: 0,
+      topApps: const [],
+      category: UsageCategory.unknown,
+      categoryBreakdownSeconds: const {},
+      alignmentScore: null,
+      unlockCount: 0,
+      notificationCount: 0,
+    );
+  }
+
+  Future<ScheduleModel?> _fetchSchedule(DateTime date) async {
+    try {
+      final dateKey = _dateKey(date);
+
+      final dateDoc = await _schedules
+          .doc(dateKey)
+          .get()
+          .timeout(_kFirestoreReadTimeout);
+      if (dateDoc.exists) return ScheduleModel.fromFirestore(dateDoc);
+
+      final templateSnap = await _schedules
+          .where('isDefault', isEqualTo: true)
+          .limit(1)
+          .get()
+          .timeout(_kFirestoreReadTimeout);
+
+      return templateSnap.docs.isNotEmpty
+          ? ScheduleModel.fromFirestore(templateSnap.docs.first)
+          : null;
+    } on SocketException catch (e) {
+      debugPrint('[AlignmentService] _fetchSchedule: SocketException: $e');
+      return null;
+    } on FirebaseException catch (e) {
+      debugPrint(
+        '[AlignmentService] _fetchSchedule: '
+        'FirebaseException ${e.code}: ${e.message}',
+      );
+      return null;
+    } on TimeoutException {
+      debugPrint(
+        '[AlignmentService] _fetchSchedule: '
+        'timed out after ${_kFirestoreReadTimeout.inSeconds}s',
+      );
+      return null;
+    } catch (e) {
+      debugPrint('[AlignmentService] _fetchSchedule error: $e');
+      return null;
+    }
+  }
+
+  Future<void> _persistRecord(AlignmentRecord record) async {
+    try {
+      final serverAck = _alignmentRecords
+          .doc(record.id)
+          .set(record.toMap(), SetOptions(merge: true));
+
+      debugPrint('[AlignmentService] write cached (local) → ${record.id}');
+
+      unawaited(
+        serverAck
+            .then(
+              (_) => debugPrint(
+                '[AlignmentService] write synced (server) → ${record.id}',
+              ),
+            )
+            .catchError(
+              (Object e) => debugPrint(
+                '[AlignmentService] write will retry on reconnect '
+                '(${e.runtimeType}) → ${record.id}',
+              ),
+            ),
+      );
+    } catch (e) {
+      debugPrint('[AlignmentService] _persistRecord unexpected error: $e');
+    }
+  }
+
+  Future<void> _maybeNudge(AlignmentRecord record, ScheduleBlock? block) async {
+    if (block == null) return;
+    try {
+      final message = record.status == AlignmentStatus.distracted
+          ? '📵 Your ${block.type.label} block is active '
+                "— you're getting distracted. Realign now."
+          : '⚡ Heads up — your ${block.type.label} block is active '
+                "but your phone usage doesn't match.";
+
+      await _notificationService
+          .showNudge(title: 'MIRI — Intention Gap Detected', body: message)
+          .timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      debugPrint('[AlignmentService] _maybeNudge: notification timed out');
+    } catch (e) {
+      debugPrint('[AlignmentService] _maybeNudge error (non-fatal): $e');
+    }
+  }
+
+  CollectionReference<Map<String, dynamic>> get _alignmentRecords =>
+      _firestore.collection('users').doc(_userId).collection('focusRecords');
+
+  CollectionReference<Map<String, dynamic>> get _schedules =>
+      _firestore.collection('users').doc(_userId).collection('schedules');
+
+  String _auditDocId(DateTime dt) {
+    final bucket = (dt.minute ~/ 10) * 10;
+    final datePart =
+        '${dt.year}${dt.month.toString().padLeft(2, '0')}'
+        '${dt.day.toString().padLeft(2, '0')}';
+    final hourPart = dt.hour.toString().padLeft(2, '0');
+    final bucketPart = bucket.toString().padLeft(2, '0');
+    return '${_userId}_${datePart}_${hourPart}_$bucketPart';
+  }
+
+  String _dateKey(DateTime dt) =>
+      '${dt.year}-${dt.month.toString().padLeft(2, '0')}-'
+      '${dt.day.toString().padLeft(2, '0')}';
+}

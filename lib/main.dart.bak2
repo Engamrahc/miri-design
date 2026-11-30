@@ -1,0 +1,312 @@
+import 'dart:async';
+
+import 'package:firebase_app_check/firebase_app_check.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'auth_router.dart';
+import 'core/theme/app_theme.dart';
+import 'firebase_options.dart';
+import 'providers/providers.dart';
+import 'providers/ble_provider.dart'; // bleTransportProvider, bleStateProvider
+import 'providers/focus_synthesis_providers.dart';
+import 'services/alignment_orchestrator.dart';
+import 'services/background_worker.dart';
+import 'services/ble/flutter_blue_plus_transport.dart';
+import 'services/app_inventory_service.dart';
+import 'services/system_bridge_content.dart';
+import 'services/content_evaluator.dart';
+import 'services/miri_nudge.dart';
+import 'services/notification_service.dart';
+import 'services/system_bridge.dart';
+
+const _kSuppressedPatterns = <String>[
+  'SecurityException',
+  'Unknown calling package',
+  'DEVELOPER_ERROR',
+  'ConnectionResult',
+  'GoogleSignIn',
+];
+
+bool _isSuppressedError(Object error) {
+  final msg = error.toString();
+  return _kSuppressedPatterns.any(msg.contains);
+}
+
+void _installErrorHandlers() {
+  final originalFlutterError = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    if (_isSuppressedError(details.exception)) {
+      return;
+    }
+    originalFlutterError?.call(details);
+  };
+
+  PlatformDispatcher.instance.onError = (error, stack) {
+    if (_isSuppressedError(error)) return true;
+    return false;
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MIRI-CTX-04c debug harness
+//
+// ContentEvaluator has no production caller until Phase 3 wires it into
+// MiriStateEngine. Without one, evaluate() is never invoked and no [CTX] line
+// ever reaches logcat. This fires every 15s against a hardcoded goal so the
+// cloud path can be exercised before the schedule integration exists.
+//
+// Defined once, at file scope, and started from exactly one place in main().
+// Two copies of this block is what produced duplicate [CTX] lines and double
+// Gemini calls against the 200/day cap.
+//
+// DELETE THIS FUNCTION AND ITS CALL BEFORE THE DEFENSE BUILD.
+// ─────────────────────────────────────────────────────────────────────────────
+Timer? _ctxDebugTimer;
+
+Future<void> _startContentDebugHarness() async {
+  if (!kDebugMode) return;
+  if (_ctxDebugTimer != null) return; // guard against a second start
+
+  // MIRI-CTX-04f: probe dumps screen text to logcat. Leave false unless you are
+  // actively hunting view IDs on the OPPO.
+  await SystemBridge.instance.setContentProbeEnabled(false);
+
+  // The opt-in is persisted natively now. Forcing it true here overrides the
+  // user's Settings toggle and makes the persistence test meaningless — flip it
+  // from the card instead.
+  ContentEvaluator.instance.cloudEnabled = true;
+
+  _ctxDebugTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+    final signal = await SystemBridge.instance.getContentSignalTyped();
+    debugPrint(signal.debugLine); // already carries worth= and age=
+
+    if (!signal.isWorthEvaluating) return;
+
+    // TODO(MIRI-CTX-04f): evaluate() takes the ContentSignal from
+    // services/content_models.dart, not MiriContentSignal. Re-enable once the
+    // two models are reconciled — see below.
+    // final verdict = await ContentEvaluator.instance.evaluate(
+    //   signal: signal,
+    //   blockGoal: 'Philippine History review',
+    // );
+    // debugPrint('[CTX] verdict → ${verdict.trailLine}');
+  });
+}
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  _installErrorHandlers();
+
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+  } catch (e) {
+    debugPrint('[MIRI] Firebase init error: $e');
+  }
+
+  // ── MIRI-CTX-04d: App Check ────────────────────────────────────────────────
+  // MUST run after Firebase.initializeApp() and BEFORE anything touches
+  // Firebase AI Logic. The console showed 41/41 requests as "Unverified:
+  // outdated client", which means requests were arriving with NO App Check
+  // token at all - the symptom of this call never running, running too late,
+  // or throwing.
+  //
+  // Play Integrity cannot attest a `flutter run` build (the APK is not
+  // Play-signed), so debug builds use the debug provider. Its one-time token
+  // must be registered in Firebase console > App Check > Apps > Manage debug
+  // tokens. Release builds keep Play Integrity, which is the real enforcement.
+  //
+  // Deliberately NOT wrapped in a silent catch: if this fails, every Gemini
+  // call fails downstream with a misleading error, and that is worth shouting
+  // about rather than swallowing.
+  try {
+    await FirebaseAppCheck.instance.activate(
+      androidProvider: kDebugMode
+          ? AndroidProvider.debug
+          : AndroidProvider.playIntegrity,
+    );
+    debugPrint(
+      '[AppCheck] activated, '
+      'provider=${kDebugMode ? "debug" : "playIntegrity"}',
+    );
+  } catch (e) {
+    debugPrint('[AppCheck] ACTIVATION FAILED: $e');
+    debugPrint('[AppCheck] Gemini calls will be rejected until this is fixed.');
+  }
+
+  try {
+    await NotificationService.instance.initialize();
+  } catch (e) {
+    debugPrint('[MIRI] NotificationService init failed: $e');
+  }
+
+  try {
+    await BackgroundWorker.instance.initialize();
+  } catch (e) {
+    debugPrint('[MIRI] BackgroundWorker init failed: $e');
+  }
+
+  try {
+    await AppInventoryService().hydrateRegistry();
+  } catch (e) {
+    debugPrint('[MIRI] hydrateRegistry failed: $e');
+  }
+
+  // Debug only. Remove before the defense build.
+  try {
+    await _startContentDebugHarness();
+  } catch (e) {
+    debugPrint('[CTX] debug harness failed to start: $e');
+  }
+
+  runApp(
+    ProviderScope(
+      overrides: [
+        bleTransportProvider.overrideWithValue(FlutterBluePlusTransport()),
+      ],
+      child: const MiriApp(),
+    ),
+  );
+}
+
+class MiriApp extends ConsumerStatefulWidget {
+  const MiriApp({super.key});
+
+  @override
+  ConsumerState<MiriApp> createState() => _MiriAppState();
+}
+
+class _MiriAppState extends ConsumerState<MiriApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    MiriNudge.appInForeground = true;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+
+    // MIRI-NUDGE-01: the bubble only shows when MIRI is NOT on screen.
+    MiriNudge.appInForeground = state == AppLifecycleState.resumed;
+
+    // Only launch overlay if a user is actively signed in
+    final user = ref.read(authStateProvider).value;
+    if (user == null) return;
+
+    // OVERLAY-REMOVED
+    // The floating buddy window is gone. It fired on paused AND inactive AND
+    // hidden, and the overlay window itself re-triggered the callback, so a
+    // single app switch produced five startOverlay() calls and a visible
+    // flicker. Feedback now goes to the BLE companion (the channel the study
+    // actually argues for) and to the in-app AI panel.
+    //
+    // stopOverlay() is kept deliberately: it tears down any overlay window left
+    // running by a previous build of the app.
+    if (state == AppLifecycleState.resumed) {
+      SystemBridge.instance.stopOverlay();
+    }
+  }
+
+  Future<void> _initAmbientAgent() async {
+    final hasPermission = await SystemBridge.instance.checkOverlayPermission();
+    if (hasPermission) {
+      // Intentionally DO NOT start the overlay here anymore.
+      // We only start the invisible Background Service.
+      await SystemBridge.instance.startAgentService();
+      debugPrint(
+        '[MIRI SystemBridge] Foreground tracking active. Overlay waiting for background.',
+      );
+    } else {
+      debugPrint('[MIRI SystemBridge] SYSTEM_ALERT_WINDOW permission missing!');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(authStateProvider, (previous, next) {
+      final user = next.value;
+
+      if (user != null) {
+        _initAmbientAgent();
+
+        BackgroundWorker.instance.registerAuditTask().catchError((e) {
+          debugPrint('[MIRI] registerAuditTask failed: $e');
+        });
+
+        AlignmentOrchestrator.instance
+            .startForUser(
+              uid: user.uid,
+              usageService: ref.read(usageServiceProvider),
+              notificationService: ref.read(notificationServiceProvider),
+              firestore: ref.read(firestoreProvider),
+            )
+            .catchError((e) {
+              debugPrint('[MIRI] startForUser failed: $e');
+            });
+      } else {
+        SystemBridge.instance.stopOverlay();
+        SystemBridge.instance.stopAgentService();
+
+        BackgroundWorker.instance.cancelAuditTask().catchError((e) {
+          debugPrint('[MIRI] cancelAuditTask failed: $e');
+        });
+
+        AlignmentOrchestrator.instance.stopCurrent().catchError((e) {
+          debugPrint('[MIRI] stopCurrent failed: $e');
+        });
+      }
+    });
+
+    // SIMULTANEOUS-DISPATCH
+    // The hardware command used to be sent from DashboardScreen.build() while
+    // the software update was sent from here. Two listeners in two widgets
+    // meant the buddy only reacted while that particular screen happened to be
+    // mounted - so "software and hardware react together" was not guaranteed.
+    // Both now leave from this listener, which lives on the root widget and is
+    // always mounted, so the ESP32 and the app change state on the same frame.
+    ref.listen(miriSynthesisProvider, (previous, next) {
+      if (next == null) return;
+      if (next.buddyEmotion == previous?.buddyEmotion) return;
+
+      // Hardware: ambient physical cue (no-ops safely when not connected).
+      ref.read(bleStateProvider.notifier).sendCommand(next.buddyCommand);
+
+      // Software: native surface state.
+      SystemBridge.instance.updateOverlayEmotion(next.buddyEmotion.name);
+
+      debugPrint(
+        '[MIRI] dispatch ${next.buddyEmotion.name} '
+        '(class=${next.focusClass?.label ?? "none"}, '
+        'source=${next.isHeuristicOverride ? "heuristic" : "model"})',
+      );
+
+      // MIRI-NUDGE-02: automatic drift nudge. onSynthesisChanged applies the
+      // transition test (entering concerned/alert only), the 10-minute
+      // cooldown, and the app-must-be-backgrounded rule internally.
+      MiriNudge.onSynthesisChanged(
+        previousEmotion: previous?.buddyEmotion.name,
+        currentEmotion: next.buddyEmotion.name,
+        headline: next.headline,
+      );
+    });
+
+    return MaterialApp(
+      title: 'MIRI',
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.dark,
+      home: const AuthRouter(),
+    );
+  }
+}

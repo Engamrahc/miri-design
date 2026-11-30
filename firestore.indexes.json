@@ -1,0 +1,14 @@
+{
+  "indexes": [
+    {
+      "_comment": "Required by MlSampleRepository.watchSamplesForUser, which executes a where('userId') + orderBy('timestamp') query. Without this index the Analytics tab returns failed-precondition.",
+      "collectionGroup": "miriMLSamples",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "userId",    "order": "ASCENDING"  },
+        { "fieldPath": "timestamp", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

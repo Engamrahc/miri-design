@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- PILOT-A2: matches the pilot build. Accessibility events are used only
+         as timestamps (MiriAccessibilityService.onAccessibilityEvent), and
+         screen reading is forced off at launch (main.dart, PILOT-04). If a
+         later build turns Screen Context on, replace the last sentence with
+         the A2 "If you turn on Screen Context..." wording. -->
+    <string name="accessibility_service_description">MIRI uses Accessibility to notice which app is open and when you last tapped, scrolled or typed, so your companion can tell focused work from drifting. It records only the time of these actions, never the words you type, your messages or your passwords. MIRI does not read what is on your screen in this version.</string>
+</resources>

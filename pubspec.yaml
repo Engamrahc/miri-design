@@ -1,0 +1,81 @@
+name: ecm
+description: "MIRI: A Privacy-First Ambient Companion for Bridging the Intention-Action Gap."
+publish_to: 'none'
+
+version: 1.0.0+2
+
+environment:
+  sdk: ^3.11.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+    
+  tflite_flutter: ^0.11.0
+  cupertino_icons: ^1.0.8
+
+  # State Management
+  flutter_riverpod: ^2.6.1
+
+  # Firebase
+  firebase_core: ^4.13.0        # was ^4.6.0 — see note below
+  firebase_auth: ^6.5.7         # was ^6.3.0 — see note below
+  cloud_firestore: ^6.2.0
+
+  # MIRI-CTX-04 — Cloud AI Context
+  firebase_ai: ^3.15.0
+  firebase_app_check: ^0.4.6    # Amendment 1: without this, no enforcement
+  firebase_remote_config: ^6.0.0  # model name, per Amendment 4
+
+  # Services & Background Tasks
+  app_usage: ^4.1.0
+  workmanager: ^0.9.0+3
+  permission_handler: ^11.4.0
+  flutter_local_notifications: ^17.2.4
+
+  # UI, Charts & Animations
+  animations: ^2.0.11
+  table_calendar: ^3.1.3
+
+  # Utilities
+  uuid: ^4.4.0
+  intl: ^0.19.0
+  collection: ^1.18.0
+  timezone: ^0.9.4
+  shared_preferences: ^2.5.5
+
+  flutter_blue_plus: ^1.32.0
+
+  # PILOT-VOICE-01: MIRI's voice clips
+  audioplayers: ^6.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.2
+  
+  # Code Generation Systems
+  build_runner: ^2.5.4
+  fake_cloud_firestore: ^4.4.0
+  firebase_auth_mocks: ^0.15.2
+
+flutter:
+  uses-material-design: true
+
+  # ── Assets ──────────────────────────────────────────────────────────────────
+  assets:
+    - assets/miri_model.tflite
+    - assets/scaler_params.json
+    - assets/voice/
+
+  # ── Fonts ───────────────────────────────────────────────────────────────────
+  fonts:
+    - family: Lexend
+      fonts:
+        - asset: assets/fonts/Lexend-VariableFont_wght.ttf
+
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-VariableFont_opsz,wght.ttf
+        - asset: assets/fonts/Inter-Italic-VariableFont_opsz,wght.ttf
+          style: italic

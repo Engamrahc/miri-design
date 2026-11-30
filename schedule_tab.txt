@@ -1,0 +1,860 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../providers/providers.dart';
+import '../../providers/active_session_provider.dart';
+import '../../providers/focus_synthesis_providers.dart';
+import '../../models/schedule_model.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/widgets/glass_card.dart';
+import '../../core/widgets/active_session_card.dart';
+import '../../ui/session_start_screen.dart';
+import '../session/adhoc_session_sheet.dart';
+
+import 'package:flutter/material.dart';
+
+final _selectedWeekdayProvider = StateProvider<int>(
+  (ref) => DateTime.now().weekday,
+);
+
+class ScheduleTab extends ConsumerStatefulWidget {
+  const ScheduleTab({super.key});
+
+  @override
+  ConsumerState<ScheduleTab> createState() => _ScheduleTabState();
+}
+
+class _ScheduleTabState extends ConsumerState<ScheduleTab>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  WeeklySchedule _weeklySchedule = const WeeklySchedule();
+  bool _hydrated = false;
+  bool _isSaving = false;
+
+  void _hydrateFromModel(ScheduleModel? model) {
+    if (_hydrated || model == null) return;
+    _hydrated = true;
+    if (model.hasWeeklySchedule) {
+      setState(() => _weeklySchedule = model.weeklySchedule!);
+    } else if (model.blocks.isNotEmpty) {
+      var ws = const WeeklySchedule();
+      for (final day in model.activeWeekdays) {
+        for (final block in model.sortedBlocks) {
+          ws = ws.withBlockOnDay(day, block);
+        }
+      }
+      setState(() => _weeklySchedule = ws);
+    }
+  }
+
+  Future<void> _assignBlock(
+    int weekday,
+    TimeOfDay start,
+    TimeOfDay end,
+    ScheduleBlockType type,
+  ) async {
+    final newBlock = ScheduleBlock(
+      id: const Uuid().v4(),
+      type: type,
+      startTime: start,
+      endTime: end,
+      isRecurring: true,
+      recurrenceDays: <int>[weekday],
+    );
+    setState(() {
+      _weeklySchedule = _weeklySchedule.withBlockOnDay(weekday, newBlock);
+    });
+    await _persist();
+  }
+
+  Future<void> _removeBlock(int weekday, String blockId) async {
+    setState(() {
+      _weeklySchedule = _weeklySchedule.removeBlockFromDay(weekday, blockId);
+    });
+    await _persist();
+  }
+
+  Future<void> _applyTemplate(int weekday, String templateType) async {
+    HapticFeedback.mediumImpact();
+    var ws = _weeklySchedule;
+    // Clear current day
+    for (final existing in ws.blocksForDay(weekday)) {
+      ws = ws.removeBlockFromDay(weekday, existing.id);
+    }
+
+    if (templateType == 'heavy_focus') {
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.deepWork, 9, 0, 12, 0),
+      );
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.meal, 12, 0, 13, 0),
+      );
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.deepWork, 13, 0, 16, 0),
+      );
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.leisure, 18, 0, 21, 0),
+      );
+    } else if (templateType == 'balanced') {
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.study, 10, 0, 12, 0),
+      );
+      ws = ws.withBlockOnDay(
+        weekday,
+        _createBlock(weekday, ScheduleBlockType.gym, 16, 0, 17, 30),
+      );
+    }
+
+    setState(() => _weeklySchedule = ws);
+    await _persist();
+  }
+
+  ScheduleBlock _createBlock(
+    int day,
+    ScheduleBlockType type,
+    int sH,
+    int sM,
+    int eH,
+    int eM,
+  ) {
+    return ScheduleBlock(
+      id: const Uuid().v4(),
+      type: type,
+      startTime: TimeOfDay(hour: sH, minute: sM),
+      endTime: TimeOfDay(hour: eH, minute: eM),
+      isRecurring: true,
+      recurrenceDays: <int>[day],
+    );
+  }
+
+  Future<void> _persist() async {
+    setState(() => _isSaving = true);
+    try {
+      final uid = ref.read(firebaseAuthProvider).currentUser?.uid ?? '';
+      if (uid.isEmpty) return;
+      final repo = ref.read(userRepositoryProvider);
+      final now = DateTime.now();
+      final existing = await repo.getSchedule(uid, now);
+
+      final templateToSave = existing == null
+          ? ScheduleModel(
+              id: const Uuid().v4(),
+              userId: uid,
+              name: 'Weekly Schedule',
+              blocks: const [],
+              createdAt: now,
+              updatedAt: now,
+              isDefault: true,
+              isTemplate: true,
+              weeklySchedule: _weeklySchedule,
+            )
+          : ScheduleModel(
+              id: existing.id,
+              userId: existing.userId,
+              name: existing.name,
+              description: existing.description,
+              blocks: existing.blocks,
+              createdAt: existing.createdAt,
+              updatedAt: now,
+              archivedAt: existing.archivedAt,
+              isDefault: true,
+              isTemplate: true,
+              activeWeekdays: existing.activeWeekdays,
+              weeklySchedule: _weeklySchedule,
+            );
+
+      await repo.saveTemplateSchedule(uid, templateToSave);
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  void _showAddBlockSheet(int weekday) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (_) => _AddBlockSheet(
+        onSave: (type, start, end) => _assignBlock(weekday, start, end, type),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+
+    // ── Hydration (setState-during-build fix) ────────────────────────────
+    // The previous revision called `scheduleAsync.whenData(_hydrateFromModel)`
+    // synchronously inside build; _hydrateFromModel calls setState, which is
+    // illegal during build and crashed intermittently on first data arrival.
+    // ref.listen fires OUTSIDE build, and the post-frame branch below covers
+    // the initial-value case (data already resolved before first build, so
+    // the listener would never fire).
+    ref.listen(todayScheduleProvider, (previous, next) {
+      next.whenData(_hydrateFromModel);
+    });
+    final scheduleAsync = ref.watch(todayScheduleProvider);
+    if (!_hydrated && scheduleAsync.hasValue) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _hydrateFromModel(scheduleAsync.value);
+      });
+    }
+
+    final selectedWeekday = ref.watch(_selectedWeekdayProvider);
+    final blocks = _weeklySchedule.blocksForDay(selectedWeekday);
+    final hasActiveSession = ref.watch(activeSessionProvider) != null;
+
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      floatingActionButton: FloatingActionButton.extended(
+        backgroundColor: AppColors.accent,
+        foregroundColor: AppColors.background,
+        icon: const Icon(Icons.add_rounded),
+        label: const Text('Add Block'),
+        onPressed: () => _showAddBlockSheet(selectedWeekday),
+      ),
+      body: Stack(
+        children: [
+          CustomScrollView(
+            physics: const BouncingScrollPhysics(),
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
+                  child: Text(
+                    'SCHEDULE',
+                    style: AppTypography.labelLarge.copyWith(
+                      color: AppColors.accent,
+                      letterSpacing: 4,
+                    ),
+                  ),
+                ),
+              ),
+              // ── Session surface ─────────────────────────────────────────
+              // Exactly one of the two renders:
+              //   • a session is running → ActiveSessionCard (task, countdown,
+              //     End/Finish) — the launch card is hidden so the student
+              //     can't stack a second session on top of the first;
+              //   • otherwise → the launch card (wizard / quick start / ad-hoc).
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: ActiveSessionCard(),
+                ),
+              ),
+              if (!hasActiveSession)
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    child: _SessionLaunchCard(),
+                  ),
+                ),
+              SliverToBoxAdapter(
+                child: _WeekdaySelector(
+                  selectedDay: selectedWeekday,
+                  weeklySchedule: _weeklySchedule,
+                  onDaySelected: (d) =>
+                      ref.read(_selectedWeekdayProvider.notifier).state = d,
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        'Quick Templates:',
+                        style: AppTypography.labelSmall.copyWith(
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      GestureDetector(
+                        onTap: () =>
+                            _applyTemplate(selectedWeekday, 'heavy_focus'),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.glassFill,
+                            borderRadius: AppRadius.pillBr,
+                            border: Border.all(color: AppColors.glassBorder),
+                          ),
+                          child: Text(
+                            'Heavy Focus',
+                            style: AppTypography.labelSmall.copyWith(
+                              color: AppColors.accent,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: () =>
+                            _applyTemplate(selectedWeekday, 'balanced'),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.glassFill,
+                            borderRadius: AppRadius.pillBr,
+                            border: Border.all(color: AppColors.glassBorder),
+                          ),
+                          child: Text(
+                            'Balanced',
+                            style: AppTypography.labelSmall.copyWith(
+                              color: AppColors.info,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (blocks.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Text(
+                      "Your day is empty.\nTap 'Add Block' to structure your intentions.",
+                      textAlign: TextAlign.center,
+                      style: AppTypography.bodyMedium.copyWith(
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 100),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate((context, index) {
+                      return _DynamicBlockTile(
+                        block: blocks[index],
+                        onDelete: () =>
+                            _removeBlock(selectedWeekday, blocks[index].id),
+                      );
+                    }, childCount: blocks.length),
+                  ),
+                ),
+            ],
+          ),
+          if (_isSaving)
+            const ColoredBox(
+              color: Color(0x80000000),
+              child: Center(
+                child: CircularProgressIndicator(color: AppColors.accent),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  static Color _blockColor(ScheduleBlockType type) {
+    switch (type) {
+      case ScheduleBlockType.deepWork:
+        return AppColors.accent;
+      case ScheduleBlockType.study:
+        return const Color(0xFF60A5FA);
+      case ScheduleBlockType.gym:
+        return const Color(0xFFF97316);
+      case ScheduleBlockType.nap:
+        return const Color(0xFF818CF8);
+      case ScheduleBlockType.leisure:
+        return const Color(0xFFFBBF24);
+      case ScheduleBlockType.meal:
+        return const Color(0xFF34D399);
+      case ScheduleBlockType.commute:
+        return const Color(0xFF94A3B8);
+      default:
+        return AppColors.textSecondary;
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// _SessionLaunchCard
+//
+// Lives at the top of the Schedule tab — the primary surface for starting
+// both planned sessions (from a scheduled block) and spontaneous ones (the
+// "forgotten-quiz" case the user asked for).  Two affordances:
+//   • Primary → full SessionStartScreen wizard (pick activity, apps, duration)
+//   • Secondary → quickStart:true → straight to duration step, pre-fills
+//     Studying + sensible whitelist so the student can start in ~3 taps.
+//
+// Now a ConsumerWidget: when a wizard/sheet pops `true`, it (a) reloads
+// activeSessionProvider so the ActiveSessionCard appears immediately, and
+// (b) forces an immediate re-classification so the session whitelist takes
+// effect on the very next verdict instead of waiting for the 45 s poll —
+// LiveFocusNotifier.refresh() was public exactly for this and previously
+// had no caller.
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _SessionLaunchCard extends ConsumerWidget {
+  const _SessionLaunchCard();
+
+  Future<void> _afterStart(WidgetRef ref, bool? started) async {
+    if (started != true) return;
+    await ref.read(activeSessionProvider.notifier).reload();
+    await ref.read(liveFocusSnapshotProvider.notifier).refresh();
+  }
+
+  Future<void> _openWizard(
+    BuildContext context,
+    WidgetRef ref, {
+    bool quickStart = false,
+  }) async {
+    HapticFeedback.mediumImpact();
+    final started = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => SessionStartScreen(quickStart: quickStart),
+      ),
+    );
+    await _afterStart(ref, started);
+  }
+
+  Future<void> _openAdHoc(BuildContext context, WidgetRef ref) async {
+    HapticFeedback.mediumImpact();
+    final started = await showAdHocSessionSheet(context);
+    await _afterStart(ref, started);
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return GlassCard(
+      variant: GlassCardVariant.accent,
+      padding: const EdgeInsets.all(AppSpacing.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // ── Primary CTA ──────────────────────────────────────────────
+          GestureDetector(
+            onTap: () => _openWizard(context, ref),
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              decoration: BoxDecoration(
+                color: AppColors.accent,
+                borderRadius: AppRadius.lgBr,
+                boxShadow: AppShadows.accentGlow,
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.play_arrow_rounded,
+                    size: 22,
+                    color: AppColors.background,
+                  ),
+                  const SizedBox(width: AppSpacing.xs),
+                  Text(
+                    'START FOCUS SESSION',
+                    style: AppTypography.labelLarge.copyWith(
+                      color: AppColors.background,
+                      letterSpacing: 1.5,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          // ── Quick start ──────────────────────────────────────────────
+          GestureDetector(
+            onTap: () => _openWizard(context, ref, quickStart: true),
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.glassFill,
+                borderRadius: AppRadius.lgBr,
+                border: Border.all(color: AppColors.glassBorder),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.bolt_rounded,
+                    size: 16,
+                    color: AppColors.accent,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Quick Start · 25 min',
+                    style: AppTypography.labelMedium.copyWith(
+                      color: AppColors.accent,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          // ── Unforeseen task → ad-hoc named session ──────────────────
+          GestureDetector(
+            onTap: () => _openAdHoc(context, ref),
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.glassFill,
+                borderRadius: AppRadius.lgBr,
+                border: Border.all(color: AppColors.glassBorder),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.flash_on_rounded,
+                    size: 16,
+                    color: AppColors.textSecondary,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Something came up? Start a task',
+                    style: AppTypography.labelMedium.copyWith(
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── Dynamic Block Tile (Replaces the rigid 24-hour slot) ─────────────────────
+
+class _DynamicBlockTile extends StatelessWidget {
+  const _DynamicBlockTile({required this.block, required this.onDelete});
+  final ScheduleBlock block;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _ScheduleTabState._blockColor(block.type);
+
+    // Calculate rough visual height based on duration (1 min = 1.5 pixels for a proportional look)
+    final durationMins =
+        (block.endTime.hour * 60 + block.endTime.minute) -
+        (block.startTime.hour * 60 + block.startTime.minute);
+    final visualHeight = (durationMins.toDouble() * 1.5).clamp(80.0, 300.0);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 60,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  block.startTime.format(context),
+                  style: AppTypography.labelSmall.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  block.endTime.format(context),
+                  style: AppTypography.bodySmall.copyWith(
+                    color: AppColors.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: GlassCard(
+              padding: const EdgeInsets.all(0),
+              height: visualHeight,
+              borderColor: color.withOpacity(0.3),
+              child: Row(
+                children: [
+                  Container(
+                    width: 6,
+                    decoration: BoxDecoration(
+                      color: color,
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(12),
+                        bottomLeft: Radius.circular(12),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                // .label, not .name — the enum identifier
+                                // ("deepWork") is developer-facing; the panel
+                                // sees "Deep Work".
+                                block.type.label.toUpperCase(),
+                                style: AppTypography.labelSmall.copyWith(
+                                  color: color,
+                                  letterSpacing: 1.2,
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: onDelete,
+                                child: const Icon(
+                                  Icons.close,
+                                  size: 16,
+                                  color: AppColors.textTertiary,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Spacer(),
+                          Text(
+                            '$durationMins Minutes',
+                            style: AppTypography.bodySmall.copyWith(
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── Add Block Bottom Sheet ────────────────────────────────────────────────────
+
+class _AddBlockSheet extends StatefulWidget {
+  const _AddBlockSheet({required this.onSave});
+  final void Function(ScheduleBlockType, TimeOfDay, TimeOfDay) onSave;
+
+  @override
+  State<_AddBlockSheet> createState() => _AddBlockSheetState();
+}
+
+class _AddBlockSheetState extends State<_AddBlockSheet> {
+  ScheduleBlockType _type = ScheduleBlockType.deepWork;
+  TimeOfDay _start = const TimeOfDay(hour: 9, minute: 0);
+  TimeOfDay _end = const TimeOfDay(hour: 10, minute: 0);
+
+  Future<void> _pickTime(bool isStart) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: isStart ? _start : _end,
+    );
+    if (picked != null) {
+      setState(() {
+        if (isStart) {
+          _start = picked;
+        } else {
+          _end = picked;
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border.all(color: AppColors.glassBorder),
+      ),
+      child: SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'ADD NEW BLOCK',
+              style: AppTypography.labelLarge.copyWith(
+                color: AppColors.accent,
+                letterSpacing: 2,
+              ),
+            ),
+            const SizedBox(height: 24),
+            Text(
+              'Activity Type',
+              style: AppTypography.labelSmall.copyWith(
+                color: AppColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<ScheduleBlockType>(
+              initialValue: _type,
+              dropdownColor: AppColors.surfaceElevated,
+              items: ScheduleBlockType.values
+                  .map(
+                    // .label, not .name — "Deep Work", not "deepWork".
+                    (t) => DropdownMenuItem(value: t, child: Text(t.label)),
+                  )
+                  .toList(),
+              onChanged: (v) => setState(() => _type = v!),
+            ),
+            const SizedBox(height: 24),
+            Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => _pickTime(true),
+                    child: GlassCard(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Start Time',
+                            style: AppTypography.labelSmall.copyWith(
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            _start.format(context),
+                            style: AppTypography.titleLarge,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => _pickTime(false),
+                    child: GlassCard(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'End Time',
+                            style: AppTypography.labelSmall.copyWith(
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            _end.format(context),
+                            style: AppTypography.titleLarge,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 32),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: ElevatedButton(
+                onPressed: () {
+                  widget.onSave(_type, _start, _end);
+                  Navigator.pop(context);
+                },
+                child: const Text('Add to Schedule'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WeekdaySelector extends StatelessWidget {
+  const _WeekdaySelector({
+    required this.selectedDay,
+    required this.onDaySelected,
+    required this.weeklySchedule,
+  });
+  final int selectedDay;
+  final void Function(int) onDaySelected;
+  final WeeklySchedule weeklySchedule;
+
+  static const List<(int, String)> _weekdays = [
+    (1, 'M'),
+    (2, 'T'),
+    (3, 'W'),
+    (4, 'T'),
+    (5, 'F'),
+    (6, 'S'),
+    (7, 'S'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: _weekdays.map((e) {
+          final isSelected = e.$1 == selectedDay;
+          return Expanded(
+            child: GestureDetector(
+              onTap: () => onDaySelected(e.$1),
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 2),
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                decoration: BoxDecoration(
+                  color: isSelected ? AppColors.accent : AppColors.glassFill,
+                  borderRadius: AppRadius.mdBr,
+                  border: Border.all(
+                    color: isSelected
+                        ? AppColors.accent
+                        : AppColors.glassBorder,
+                  ),
+                ),
+                child: Center(
+                  child: Text(
+                    e.$2,
+                    style: TextStyle(
+                      color: isSelected
+                          ? AppColors.background
+                          : AppColors.textSecondary,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}

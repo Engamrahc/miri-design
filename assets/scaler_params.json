@@ -1,0 +1,79 @@
+{
+  "scaler_type": "RobustScaler",
+  "description": "Apply: normalized = (raw_value - center_[i]) / scale_[i]",
+  "feature_columns": [
+    "session_duration",
+    "whitelisted_app_duration",
+    "non_whitelisted_app_duration",
+    "app_count",
+    "app_switch_rate",
+    "tod_sin",
+    "tod_cos"
+  ],
+  "center_": [
+    314.84698486328125,
+    177.27999877929688,
+    139.55499267578125,
+    4.0,
+    1.5882207155227661,
+    0.04405530169606209,
+    0.7214077711105347
+  ],
+  "scale_": [
+    38.70100402832031,
+    303.9700012207031,
+    285.8685073852539,
+    3.0,
+    1.9874769747257233,
+    1.3020923733711243,
+    0.6368203610181808
+  ],
+  "class_names": [
+    "Deep Work",
+    "Shallow Work",
+    "Distracted",
+    "At-Risk"
+  ],
+  "label_map": {
+    "Deep Work": 1,
+    "Shallow Work": 3,
+    "Distracted": 2,
+    "At-Risk": 0
+  },
+  "best_architecture": {
+    "n_layers": 3,
+    "units": [
+      32,
+      128,
+      64
+    ],
+    "dropouts": [
+      0.2,
+      0.2,
+      0.1
+    ],
+    "l2_lambda": 4.13e-05,
+    "learning_rate": 0.000896
+  },
+  "cv_performance": {
+    "n_folds": 5,
+    "mean_accuracy": 0.9335,
+    "std_accuracy": 0.0278,
+    "mean_precision": 0.9371,
+    "std_precision": 0.025,
+    "mean_recall": 0.9309,
+    "std_recall": 0.0259,
+    "mean_macro_f1": 0.9308,
+    "std_macro_f1": 0.0279
+  },
+  "dataset_info": {
+    "raw_rows": 408,
+    "dropped_rows": 1,
+    "clean_rows": 407,
+    "drop_reasons": [
+      "session_duration < 30s \u2014 phantom/OS sessions",
+      "app_switch_rate > 10.0 \u2014 confirmed sensor artifact (row 149)"
+    ]
+  },
+  "generated_at": "2026-05-30T10:17:28.935106"
+}
